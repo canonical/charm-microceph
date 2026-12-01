@@ -623,12 +623,12 @@ class CephStatus(object):
 
         return json.loads(output.strip())
 
-    def ceph_health(self) -> Tuple[CephHealth, str]:
+    def ceph_health(self, timeout: int = 180) -> Tuple[CephHealth, str]:
         """Return the health of the monitor."""
         cmd = ["sudo", "microceph.ceph", "health", "detail", "--format=json"]
         try:
-            output = utils.run_cmd(cmd)
-        except subprocess.CalledProcessError:
+            output = utils.run_cmd(cmd, timeout=timeout)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             # ceph health detail command failed, possibly mon wasn't reachable
             # as it's restarting. Return unknown health for this case.
             return CephHealth.Unknown, "fault running ceph health detail command"

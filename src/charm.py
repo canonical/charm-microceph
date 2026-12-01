@@ -169,6 +169,9 @@ class MicroCephCharm(sunbeam_charm.OSBaseOperatorCharm):
         self.framework.observe(self.on.stop, self._on_stop)
         self.framework.observe(self.on.update_status, self._on_update_status)
         self.framework.observe(self.on.set_pool_size_action, self._set_pool_size_action)
+        self.framework.observe(
+            self.on.cluster_snap_refresh_action, self._on_cluster_snap_refresh_action
+        )
         self.framework.observe(self.on.peers_relation_created, self._on_peer_relation_created)
         self.framework.observe(self.on["peers"].relation_departed, self._on_peer_relation_departed)
         self.framework.observe(
@@ -278,6 +281,32 @@ class MicroCephCharm(sunbeam_charm.OSBaseOperatorCharm):
             return
 
         self.ceph_rgw.set_readiness_on_related_units()
+
+    def _on_cluster_snap_refresh_action(self, event: ops.ActionEvent) -> None:
+        """Start the existing rolling snap upgrade on the current channel."""
+        if not self.unit.is_leader():
+            event.fail("Run this action on the leader unit")
+            return
+
+        upgrades = self.cluster_upgrades
+        # Check bootstrap readiness here; the rollout waits separately for Ceph health.
+        if not upgrades.peer_int.peers_rel or not self.is_leader_ready():
+            event.fail("MicroCeph is not ready for a refresh")
+            return
+        plan = upgrades.peer_int.get_upgrade_info()
+        if (plan and not plan.get("retry-token")) or (
+            not plan and upgrades.upgrade_requested(self.model.config["snap-channel"])
+        ):
+            event.fail("A MicroCeph snap upgrade is already pending")
+            return
+
+        try:
+            if plan:
+                upgrades.retry_refresh(plan)
+            else:
+                upgrades.init_upgrade(upgrades.channel, action=True)
+        except sunbeam_guard.BlockedExceptionError as e:
+            event.fail(e.msg)
 
     def _reconcile_pending_upgrade(self, snap_chan: str) -> None:
         """Retry pending upgrade checks on leader when an upgrade is still pending."""
@@ -1502,6 +1531,8 @@ class MicroCephCharm(sunbeam_charm.OSBaseOperatorCharm):
         snap_chan = self.model.config.get("snap-channel")
 
         if self.cluster_upgrades.upgrade_requested(snap_chan):
+            if self.cluster_upgrades.peer_int.get_upgrade_info():
+                return
             ok, msg = self.cluster_upgrades.can_upgrade_charm_payload(snap_chan)
             if not ok:
                 raise sunbeam_guard.BlockedExceptionError(msg)
