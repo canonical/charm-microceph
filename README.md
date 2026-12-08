@@ -110,6 +110,12 @@ creation and key escrow. MicroCeph only publishes stable device identities and
 consumes the returned mapper path; it does not receive Vault credentials or
 keys.
 
+Before enabling this mode, select a MicroCeph snap that includes the
+[external LUKS admission and OSD startup retry fixes](https://github.com/canonical/microceph/pull/929).
+For example, amd64 revision 2187 includes both fixes, but the default
+`tentacle/stable` revision 1904 does not. Check the revision offered on the
+channel you select before attaching storage.
+
 Enable this mode before attaching OSD storage:
 
 ```bash
@@ -133,11 +139,20 @@ its result. In Vaultlocker mode, `add-osd` rejects unencrypted devices,
 `loop-spec`, and `wipe`; it also rejects `osd-devices`, `device-add-flags`,
 WAL/DB devices, and existing-LUKS enrollment. MicroCeph validates the target
 is stable, unmounted, not swap or root storage, and not a lower block-device
-layer before publishing a request.
+layer before publishing a request. Before enrollment, MicroCeph checks that
+an active LUKS mapper is backed by the requested device and that the mapper
+and on-disk LUKS UUID both match the result. In role-managed mode, the unit
+must have the `storage` role to publish new requests or enroll new OSDs.
 
 A missing matching result means Vaultlocker has not completed safely; investigate
-its unit status and logs rather than falling back to native `--encrypt`. Do not
-switch the provider back to `none` while Vaultlocker-managed storage remains.
+its unit status and logs rather than falling back to native `--encrypt`. If
+MicroCeph explicitly rejects an OSD add, the charm can retry during reconciliation
+once the cause is corrected. If the result of the add is unknown, the charm
+checks for an existing OSD and does not issue another add.
+
+Do not switch the provider back to `none` or remove and recreate the integration
+while Vaultlocker-managed storage remains. Recreating the integration assigns a
+new relation ID, and the charm does not transfer existing requests to it.
 The strictly confined Vaultlocker snap owns boot-time unlock through its Pebble
 service; MicroCeph does not create legacy `vaultlocker-decrypt@` systemd units.
 Removing a request or relation does not decrypt the device or remove its

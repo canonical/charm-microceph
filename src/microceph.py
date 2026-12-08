@@ -29,6 +29,7 @@ import ceph
 import utils
 from microceph_client import (
     Client,
+    DiskAddRejected,
     RemoteException,
     UnrecognizedClusterConfigOption,
 )
@@ -655,6 +656,18 @@ def enroll_disks_as_osds(disks: list) -> None:
 
     # pass disks as space separated arguments.
     add_batch_osds(available_disks)
+
+
+def enroll_vaultlocker_mapper(mapper_path: str) -> None:
+    """Enroll a validated external mapper using the daemon's structured disk add result."""
+    try:
+        enrollable = _is_block_device_enrollable(mapper_path)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DiskAddRejected(f"Could not inspect mapper {mapper_path}") from exc
+    if not enrollable:
+        raise DiskAddRejected(f"Mapper {mapper_path} is not enrollable as an OSD")
+
+    Client.from_socket().cluster.add_osd(mapper_path)
 
 
 def _get_disk_info(disk: str) -> dict:

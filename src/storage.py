@@ -27,22 +27,31 @@ import ops_sunbeam.guard as sunbeam_guard
 from ops.charm import ActionEvent, CharmBase, StorageAttachedEvent, StorageDetachingEvent
 from ops.framework import Object, StoredState
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, WaitingStatus
+from requests.exceptions import RequestException
 from tenacity import retry, stop_after_attempt, wait_fixed
 from vaultlocker_interfaces.encrypted_device import (
+    DEVICE_REQUESTS_FIELD,
     DeviceRequest,
+    DeviceResult,
     EncryptedDeviceProvides,
+    parse_device_requests,
 )
 
 import microceph
 import utils
 from device_flags import DeviceAddFlags, parse_device_add_flags
 from encrypted_device import (
+    StableDevice,
     resolve_stable_block_device,
     validate_fresh_encryption_target,
     validate_mapper_block_device,
 )
+from microceph_client import DiskAddRejected, RemoteException
 
 logger = logging.getLogger(__name__)
+_VAULTLOCKER_ENROLLMENT_UNKNOWN = (
+    "Vaultlocker OSD enrollment outcome is unknown; not retrying disk add"
+)
 
 
 class StorageHandler(Object):
@@ -212,7 +221,11 @@ class StorageHandler(Object):
                 )
 
     def _reconcile_vaultlocker_osds(self, event) -> None:
-        """Publish fresh-encryption requests for attached standalone OSD storage."""
+        """Publish requests and enroll Vaultlocker mappers only on eligible units."""
+        if not self._check_storage_eligibility():
+            logger.info("Vaultlocker reconciliation skipped: unit is not eligible for storage")
+            return
+
         if not self.charm.ready_for_service():
             logger.warning("MicroCeph not ready yet, deferring Vaultlocker storage reconciliation")
             event.defer()
@@ -381,27 +394,29 @@ class StorageHandler(Object):
 
     def _consume_vaultlocker_result(self, storage_name: str, request: dict, result) -> None:
         """Enroll the returned mapper once and recover its OSD mapping after a retry."""
-        self._validate_vaultlocker_mapper(result.mapper_path)
+        self._validate_vaultlocker_mapper(request, result)
         phase = request.get("phase")
         if phase == "enrolled":
             self._assert_vaultlocker_result_is_unchanged(request, result, completed=True)
             return
-        if phase == "enrolling":
+        if phase in {"enrolling", "enrollment-rejected"}:
             self._assert_vaultlocker_result_is_unchanged(request, result, completed=False)
-            self._save_vaultlocker_osd_data(storage_name, result.mapper_path)
-            request["phase"] = "enrolled"
-            return
+            if self._save_vaultlocker_osd_data(storage_name, result.mapper_path):
+                request["phase"] = "enrolled"
+                return
+            if phase == "enrolling":
+                raise sunbeam_guard.BlockedExceptionError(_VAULTLOCKER_ENROLLMENT_UNKNOWN)
 
         self._enroll_vaultlocker_mapper(storage_name, request, result)
 
-    def _validate_vaultlocker_mapper(self, mapper_path: str) -> None:
-        """Convert an unavailable provider mapper into an operator-facing status."""
+    def _validate_vaultlocker_mapper(self, request: dict, result: DeviceResult) -> None:
+        """Block enrollment unless the provider mapper matches the recorded request."""
+        target = StableDevice(path=request["request_path"], rdev=request["rdev"])
         try:
-            validate_mapper_block_device(mapper_path)
+            validate_mapper_block_device(result.mapper_path, target, result.luks_uuid)
         except ValueError as exc:
-            logger.warning("Vaultlocker mapper is not usable: %s", exc)
             raise sunbeam_guard.BlockedExceptionError(
-                "Vaultlocker returned an unavailable mapper device"
+                f"Vaultlocker mapper validation failed: {exc}"
             ) from exc
 
     def _assert_vaultlocker_result_is_unchanged(
@@ -435,8 +450,19 @@ class StorageHandler(Object):
                 "phase": "enrolling",
             }
         )
-        microceph.enroll_disks_as_osds([result.mapper_path])
-        self._save_vaultlocker_osd_data(storage_name, result.mapper_path)
+        try:
+            microceph.enroll_vaultlocker_mapper(result.mapper_path)
+        except DiskAddRejected as exc:
+            request["phase"] = "enrollment-rejected"
+            raise sunbeam_guard.BlockedExceptionError(
+                f"MicroCeph rejected Vaultlocker OSD enrollment: {exc}"
+            ) from exc
+        except (RemoteException, RequestException) as exc:
+            logger.warning("Could not confirm Vaultlocker disk add: %s", exc)
+            raise sunbeam_guard.BlockedExceptionError(_VAULTLOCKER_ENROLLMENT_UNKNOWN) from exc
+
+        if not self._save_vaultlocker_osd_data(storage_name, result.mapper_path):
+            raise sunbeam_guard.BlockedExceptionError(_VAULTLOCKER_ENROLLMENT_UNKNOWN)
         request["phase"] = "enrolled"
 
     def _set_vaultlocker_reconcile_status(
@@ -458,6 +484,7 @@ class StorageHandler(Object):
 
     def _publish_vaultlocker_requests(self, relation) -> None:
         """Publish the complete immutable request map from local durable state."""
+        self._assert_vaultlocker_relation_is_unchanged(relation)
         requests = [
             DeviceRequest(target=request["request_path"])
             for request in self._stored.vaultlocker_devices.values()
@@ -465,11 +492,24 @@ class StorageHandler(Object):
         self.encrypted_device.set_device_requests(relation, requests)
 
     def _withdraw_vaultlocker_request(self, storage_name: str) -> None:
-        """Withdraw a request after its associated Juju storage is detached."""
-        self._stored.vaultlocker_devices.pop(storage_name, None)
+        """Remove only the detached request from the relation that received it."""
+        request = self._stored.vaultlocker_devices.pop(storage_name, None)
+        if request is None:
+            return
         relation = self.charm.model.get_relation(self.encrypted_device_relation)
-        if relation is not None:
-            self._publish_vaultlocker_requests(relation)
+        if relation is None or relation.id != request.get("relation_id"):
+            return
+
+        # Detach can run while normal provisioning is blocked. Do not publish
+        # any new requests as a side effect of removing this one.
+        raw_requests = relation.data[self.model.unit].get(DEVICE_REQUESTS_FIELD)
+        if raw_requests is None:
+            return
+        requests = parse_device_requests(raw_requests)
+        remaining = [
+            published for published in requests if published.target != request["request_path"]
+        ]
+        self.encrypted_device.set_device_requests(relation, remaining)
 
     def _vaultlocker_results(self, relation) -> dict:
         """Return the complete, non-conflicting result map from provider units."""
@@ -1266,12 +1306,13 @@ class StorageHandler(Object):
                 return osd["osd"]
         return None
 
-    def _save_vaultlocker_osd_data(self, disk_name: str, mapper_path: str):
-        """Map a mapper-backed OSD to its Juju storage attachment."""
+    def _save_vaultlocker_osd_data(self, disk_name: str, mapper_path: str) -> bool:
+        """Record the mapper-backed OSD if MicroCeph has configured it."""
         osd_num = self._get_vaultlocker_mapper_osd_id(mapper_path)
         if osd_num is None:
-            raise ValueError(f"Could not find an OSD for Vaultlocker mapper {mapper_path}")
+            return False
         self._stored.osd_data[osd_num] = {"disk": disk_name}
+        return True
 
     def _get_osd_id(self, name: str):
         """Fetch the OSD number of consuming OSD, None is not used as OSD."""

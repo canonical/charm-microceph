@@ -42,6 +42,10 @@ class RemoteException(Exception):
     pass
 
 
+class DiskAddRejected(RemoteException):
+    """The disk add was rejected rather than left with an unknown result."""
+
+
 class ClusterServiceUnavailableException(RemoteException):
     """Raised when cluster service is not yet bootstrapped."""
 
@@ -198,6 +202,32 @@ class ClusterService(BaseService):
         """List all services."""
         services = self._get("/1.0/services")
         return services.get("metadata")
+
+    def add_osd(self, path: str) -> None:
+        """Add one disk without wiping or native encryption and check its daemon report."""
+        response = self._post(
+            "/1.0/disks",
+            json={"path": [path], "encrypt": False, "wipe": False},
+            allow_redirects=False,
+            timeout=180,
+        )
+        metadata = response.get("metadata") if isinstance(response, dict) else None
+        if not isinstance(metadata, dict) or response.get("type") != "sync":
+            raise RemoteException("MicroCeph returned an invalid disk add response")
+        validation_error = metadata.get("validation_error")
+        if isinstance(validation_error, str) and validation_error:
+            raise DiskAddRejected(validation_error)
+
+        reports = metadata.get("report")
+        if not isinstance(reports, list) or len(reports) != 1:
+            raise RemoteException("MicroCeph returned no unambiguous disk add report")
+        report = reports[0]
+        if not isinstance(report, dict) or report.get("path") != path:
+            raise RemoteException("MicroCeph returned a disk add report for a different device")
+        if report.get("report") == "Failure":
+            raise DiskAddRejected(report.get("error") or "disk add failed")
+        if report.get("report") != "Success":
+            raise RemoteException("MicroCeph did not confirm the disk add outcome")
 
     def get_config(self, key: str | None = None) -> List[dict]:
         """Get value of the config parameter.

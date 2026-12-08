@@ -4,14 +4,21 @@
 """Tests for Vaultlocker-backed OSD storage."""
 
 import json
+import os
+import stat
 from pathlib import Path
 from subprocess import CalledProcessError
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import ops_sunbeam.test_utils as test_utils
 import yaml
 from ops.model import BlockedStatus, WaitingStatus
+from ops_sunbeam.guard import BlockedExceptionError
+from requests.exceptions import ReadTimeout
 from unit import testbase
+from vaultlocker_interfaces.encrypted_device import DeviceResult
 
 import charm
 from encrypted_device import StableDevice
@@ -537,7 +544,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             patch.object(self.storage, "_fetch_filtered_storages", return_value=[]),
             patch("storage.validate_mapper_block_device"),
             patch("storage.microceph.ensure_dm_crypt") as ensure_dm_crypt,
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
             patch.object(self.storage, "_save_vaultlocker_osd_data"),
         ):
             self.harness.update_relation_data(
@@ -556,10 +563,55 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             )
 
         ensure_dm_crypt.assert_called_once_with()
-        enroll_disks.assert_called_once_with([mapper_path])
+        enroll_disks.assert_called_once_with(mapper_path)
         request = next(iter(self.storage._stored.vaultlocker_devices.values()))
         assert request["phase"] == "enrolled"
         assert request["mapper_path"] == mapper_path
+
+    def test_stale_mapper_result_does_not_enroll_action_device(self):
+        """An open mapper for another disk must not complete a direct-device request."""
+        target_path = "/dev/disk/by-id/wwn-0x5000c500aabbcc01"
+        mapper_path = "/dev/mapper/crypt-test"
+        luks_uuid = "b46066d6-92bd-4148-adeb-f1dc40d267bb"
+        request = {"request_path": target_path, "rdev": os.makedev(8, 16), "phase": "requested"}
+        result = DeviceResult(target_path, mapper_path, luks_uuid)
+        host_devices = {
+            target_path: SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(8, 16)),
+            mapper_path: SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, 0)),
+        }
+        host_stat = os.stat
+
+        def stat_device(path, *args, **kwargs):
+            if path in host_devices:
+                return host_devices[path]
+            return host_stat(path, *args, **kwargs)
+
+        with TemporaryDirectory() as directory:
+            sysfs = Path(directory)
+            mapper = sysfs / "253:0"
+            (mapper / "dm").mkdir(parents=True)
+            (mapper / "dm/uuid").write_text(
+                f"CRYPT-LUKS2-{luks_uuid.replace('-', '')}-crypt-test\n", encoding="ascii"
+            )
+            slave = mapper / "slaves/sdc"
+            slave.mkdir(parents=True)
+            (slave / "dev").write_text("8:32\n", encoding="ascii")
+
+            with (
+                patch("encrypted_device._SYS_DEV_BLOCK", sysfs),
+                patch("encrypted_device.os.stat", side_effect=stat_device),
+                patch("storage.microceph.ensure_dm_crypt") as ensure_dm_crypt,
+                patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
+                patch.object(self.storage, "_save_vaultlocker_osd_data"),
+            ):
+                with self.assertRaisesRegex(BlockedExceptionError, "requested device"):
+                    self.storage._consume_vaultlocker_result(
+                        f"add-osd:{target_path}", request, result
+                    )
+
+        assert request["phase"] == "requested"
+        ensure_dm_crypt.assert_not_called()
+        enroll_disks.assert_not_called()
 
     def test_detaching_pending_storage_withdraws_vaultlocker_request(self):
         """Detaching before a result withdraws the uncompleted request."""
@@ -569,8 +621,15 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             "osd-standalone/0": {
                 "request_path": stable_path,
                 "rdev": 2048,
+                "relation_id": relation_id,
                 "phase": "requested",
-            }
+            },
+            "osd-standalone/1": {
+                "request_path": f"{stable_path}-unpublished",
+                "rdev": 2049,
+                "relation_id": relation_id,
+                "phase": "requested",
+            },
         }
         relation = self.harness.charm.model.get_relation("encrypted-device")
         relation.data[self.harness.charm.unit]["device_requests"] = json.dumps({stable_path: {}})
@@ -585,6 +644,34 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         assert json.loads(relation_data["device_requests"]) == {}
         remove_osd.assert_not_called()
 
+    def test_detach_does_not_publish_old_requests_on_replacement_relation(self):
+        """Detaching a disk never transfers other old requests to a new provider."""
+        old_relation_id = self._add_vaultlocker_relation()
+        self.harness.remove_relation(old_relation_id)
+        new_relation_id = self.harness.add_relation("encrypted-device", "replacement")
+        self.harness.add_relation_unit(new_relation_id, "replacement/0")
+        storage_name = "osd-standalone/0"
+        other_storage = "osd-standalone/1"
+        self.storage._stored.vaultlocker_devices = {
+            key: {
+                "request_path": f"/dev/disk/by-id/disk-{index}",
+                "rdev": 2048 + index,
+                "relation_id": old_relation_id,
+                "phase": "requested",
+            }
+            for index, key in enumerate((storage_name, other_storage))
+        }
+        event = MagicMock()
+        event.storage.full_id = storage_name
+
+        self.storage._on_storage_detaching(event)
+
+        assert set(self.storage._stored.vaultlocker_devices) == {other_storage}
+        relation_data = self.harness.get_relation_data(
+            new_relation_id, self.harness.charm.unit.name
+        )
+        assert "device_requests" not in relation_data
+
     def test_detaching_incomplete_enrollment_withdraws_vaultlocker_request(self):
         """A storage detach stops a request even after mapper enrollment started."""
         relation_id = self._add_vaultlocker_relation()
@@ -593,11 +680,14 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             "osd-standalone/0": {
                 "request_path": stable_path,
                 "rdev": 2048,
+                "relation_id": relation_id,
                 "phase": "enrolling",
                 "mapper_path": "/dev/mapper/crypt-a1",
                 "luks_uuid": "a1",
             }
         }
+        relation = self.harness.charm.model.get_relation("encrypted-device")
+        relation.data[self.harness.charm.unit]["device_requests"] = json.dumps({stable_path: {}})
         event = MagicMock()
         event.storage.full_id = "osd-standalone/0"
 
@@ -683,7 +773,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
                 return_value=StableDevice(path=stable_path, rdev=2048),
             ),
             patch("storage.validate_fresh_encryption_target"),
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
             self.storage._on_osd_standalone_attached(MagicMock())
@@ -692,6 +782,50 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         assert json.loads(relation_data["device_requests"]) == {stable_path: {}}
         enroll_disks.assert_not_called()
         assert isinstance(self.storage.storage_status.status, WaitingStatus)
+
+    def test_vaultlocker_reconciliation_respects_storage_role(self):
+        """Eligibility gates publication and async completion, not just entry points."""
+        relation_id = self._add_vaultlocker_relation()
+        storage_name = "osd-standalone/0"
+        target = StableDevice(path="/dev/disk/by-id/osd", rdev=2048)
+        mapper_path = "/dev/mapper/crypt-test"
+        result_data = json.dumps({target.path: {"mapper_path": mapper_path, "luks_uuid": "a1"}})
+
+        with (
+            patch.object(
+                self.harness.charm, "is_unit_storage_eligible", return_value=False
+            ) as eligible,
+            patch.object(self.storage, "_clean_stale_osd_data"),
+            patch.object(self.storage, "_fetch_filtered_storages", return_value=[storage_name]),
+            patch.object(self.storage, "juju_storage_get", return_value="/dev/vdb"),
+            patch("storage.resolve_stable_block_device", return_value=target),
+            patch("storage.validate_fresh_encryption_target"),
+            patch("storage.validate_mapper_block_device"),
+            patch("storage.microceph.ensure_dm_crypt"),
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll,
+            patch.object(self.storage, "_save_vaultlocker_osd_data"),
+        ):
+            self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
+            databag = self.harness.get_relation_data(relation_id, self.harness.charm.unit.name)
+            assert "device_requests" not in databag
+            assert not self.storage._stored.vaultlocker_devices
+
+            eligible.return_value = True
+            self.storage._on_config_changed_osd_devices(MagicMock())
+            assert self.storage._stored.vaultlocker_devices[storage_name]["phase"] == "requested"
+
+            eligible.return_value = False
+            self.harness.update_relation_data(
+                relation_id, "vaultlocker/0", {"device_results": result_data}
+            )
+            enroll.assert_not_called()
+            assert self.storage._stored.vaultlocker_devices[storage_name]["phase"] == "requested"
+
+            eligible.return_value = True
+            self.storage._on_config_changed_osd_devices(MagicMock())
+
+        enroll.assert_called_once_with(mapper_path)
+        assert self.storage._stored.vaultlocker_devices[storage_name]["phase"] == "enrolled"
 
     def test_matching_vaultlocker_result_enrolls_returned_mapper(self):
         """A successful result is consumed as a mapper-backed OSD without --encrypt."""
@@ -738,7 +872,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
                 "storage.microceph.ensure_dm_crypt",
                 side_effect=record_dm_crypt_phase,
             ) as ensure_dm_crypt,
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
             patch.object(self.storage, "_save_vaultlocker_osd_data") as save_osd_data,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
@@ -746,7 +880,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
 
         ensure_dm_crypt.assert_called_once_with()
         assert phase_when_dm_crypt_is_prepared == ["requested"]
-        enroll_disks.assert_called_once_with([mapper_path])
+        enroll_disks.assert_called_once_with(mapper_path)
         save_osd_data.assert_called_once_with("osd-standalone/0", mapper_path)
         request = self.storage._stored.vaultlocker_devices["osd-standalone/0"]
         assert request["phase"] == "enrolled"
@@ -848,7 +982,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             ),
             patch("storage.validate_mapper_block_device"),
             patch("storage.microceph.ensure_dm_crypt") as ensure_dm_crypt,
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
             patch.object(self.storage, "_save_vaultlocker_osd_data") as save_osd_data,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
@@ -858,6 +992,84 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         enroll_disks.assert_not_called()
         save_osd_data.assert_called_once_with("osd-standalone/0", mapper_path)
         assert self.storage._stored.vaultlocker_devices["osd-standalone/0"]["phase"] == "enrolled"
+
+    def test_confirmed_vaultlocker_disk_add_failure_can_retry(self):
+        """Only an explicit rejection lets an absent OSD be enrolled on a later hook."""
+        target = "/dev/disk/by-id/disk"
+        mapper = "/dev/mapper/crypt-test"
+        name = f"add-osd:{target}"
+        request = {"request_path": target, "rdev": 2048, "phase": "requested"}
+        result = DeviceResult(target, mapper, "a1")
+        session = MagicMock()
+        response = session.request.return_value
+        response.json.side_effect = [
+            {"type": "sync", "metadata": {"report": [{"path": mapper, "report": "Failure"}]}},
+            {"type": "sync", "metadata": {"report": [{"path": mapper, "report": "Success"}]}},
+        ]
+
+        with (
+            patch("storage.validate_mapper_block_device"),
+            patch("storage.microceph.ensure_dm_crypt"),
+            patch("microceph._is_block_device_enrollable", return_value=True),
+            patch("microceph_client.Session", return_value=session),
+            patch("storage.microceph.enroll_disks_as_osds") as native_enroll,
+            patch(
+                "storage.microceph.list_disk_cmd",
+                side_effect=[
+                    {"ConfiguredDisks": []},
+                    {"ConfiguredDisks": [{"path": mapper, "osd": 0}]},
+                ],
+            ),
+        ):
+            with self.assertRaisesRegex(BlockedExceptionError, "rejected"):
+                self.storage._consume_vaultlocker_result(name, request, result)
+            assert request["phase"] == "enrollment-rejected"
+
+            self.storage._consume_vaultlocker_result(name, request, result)
+
+        assert request["phase"] == "enrolled"
+        assert self.storage._stored.osd_data[0] == {"disk": name}
+        assert session.request.call_count == 2
+        native_enroll.assert_not_called()
+        assert session.request.call_args.kwargs["method"] == "post"
+        assert session.request.call_args.kwargs["url"].endswith("/1.0/disks")
+        assert session.request.call_args.kwargs["json"] == {
+            "path": [mapper],
+            "encrypt": False,
+            "wipe": False,
+        }
+
+    def test_vaultlocker_disk_add_timeout_does_not_retry_on_missing_record(self):
+        """A timed-out request could still be running in the daemon."""
+        target = "/dev/disk/by-id/disk"
+        mapper = "/dev/mapper/crypt-test"
+        name = f"add-osd:{target}"
+        request = {"request_path": target, "rdev": 2048, "phase": "requested"}
+        result = DeviceResult(target, mapper, "a1")
+        session = MagicMock()
+        session.request.side_effect = ReadTimeout()
+
+        with (
+            patch("storage.validate_mapper_block_device"),
+            patch("storage.microceph.ensure_dm_crypt"),
+            patch("microceph._is_block_device_enrollable", return_value=True),
+            patch("microceph_client.Session", return_value=session),
+            patch(
+                "storage.microceph.list_disk_cmd", return_value={"ConfiguredDisks": []}
+            ) as disks,
+        ):
+            for _ in range(2):
+                with self.assertRaisesRegex(BlockedExceptionError, "outcome is unknown"):
+                    self.storage._consume_vaultlocker_result(name, request, result)
+            assert request["phase"] == "enrolling"
+            assert not self.storage._stored.osd_data
+
+            disks.return_value = {"ConfiguredDisks": [{"path": mapper, "osd": 5}]}
+            self.storage._consume_vaultlocker_result(name, request, result)
+
+        assert request["phase"] == "enrolled"
+        session.request.assert_called_once()
+        assert self.storage._stored.osd_data[5] == {"disk": name}
 
     def test_unsafe_fresh_target_blocks_vaultlocker_request(self):
         """Verify that the charm rejects unsafe local storage before publishing a request."""
@@ -1034,7 +1246,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         with (
             patch.object(self.storage, "_clean_stale_osd_data"),
             patch.object(self.storage, "_fetch_filtered_storages", return_value=[storage_name]),
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
             self.harness.update_relation_data(
@@ -1082,7 +1294,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
                 side_effect=[ValueError("mapper is not ready"), None],
             ) as validate_mapper,
             patch("storage.microceph.ensure_dm_crypt"),
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
             patch.object(self.storage, "_save_vaultlocker_osd_data"),
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
@@ -1100,7 +1312,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
             )
 
         assert validate_mapper.call_count == 2
-        enroll_disks.assert_called_once_with([mapper_path])
+        enroll_disks.assert_called_once_with(mapper_path)
         assert self.storage._stored.vaultlocker_devices[storage_name]["phase"] == "enrolled"
 
     def test_unsupported_vaultlocker_result_field_is_rejected(self):
@@ -1119,7 +1331,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         with (
             patch.object(self.storage, "_clean_stale_osd_data"),
             patch.object(self.storage, "_fetch_filtered_storages", return_value=[]),
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
             self.harness.update_relation_data(
@@ -1166,7 +1378,7 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
                 return_value=StableDevice(path=stable_path, rdev=2048),
             ),
             patch("storage.validate_fresh_encryption_target"),
-            patch("storage.microceph.enroll_disks_as_osds") as enroll_disks,
+            patch("storage.microceph.enroll_vaultlocker_mapper") as enroll_disks,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
             self.storage._on_osd_standalone_attached(MagicMock())
