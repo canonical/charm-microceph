@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+_BY_ID = Path("/dev/disk/by-id")
 _SYS_DEV_BLOCK = Path("/sys/dev/block")
 _LUKS_DM_UUID = re.compile(r"CRYPT-LUKS[12]-([0-9a-fA-F]{32})-.+")
 
@@ -31,10 +32,11 @@ def resolve_stable_block_device(device_path: str) -> StableDevice:
     if not stat.S_ISBLK(device_stat.st_mode):
         raise ValueError(f"{device_path} is not a block device")
 
-    if device_path.startswith("/dev/disk/by-id/"):
-        return StableDevice(path=device_path, rdev=device_stat.st_rdev)
+    candidate = Path(device_path)
+    if candidate.parent == _BY_ID and candidate.name != "..":
+        return StableDevice(path=str(candidate), rdev=device_stat.st_rdev)
 
-    for stable_path in sorted(glob.glob("/dev/disk/by-id/*")):
+    for stable_path in sorted(glob.glob(str(_BY_ID / "*"))):
         try:
             stable_stat = os.stat(stable_path)
         except OSError:
@@ -46,7 +48,7 @@ def resolve_stable_block_device(device_path: str) -> StableDevice:
 
 
 def validate_fresh_encryption_target(device_path: str) -> None:
-    """Reject a device that is already mounted or used as a lower layer."""
+    """Check that a raw target is unused and has no detected data before formatting."""
     target_path = os.path.realpath(device_path)
     target = _find_block_device(_lsblk_block_devices(), target_path)
     if target is None:
@@ -60,6 +62,50 @@ def validate_fresh_encryption_target(device_path: str) -> None:
         raise ValueError("device backs the root filesystem")
     if any(os.path.realpath(source) == target_path for source in _swap_sources()):
         raise ValueError("device is used as swap")
+    _validate_empty_signatures(target_path)
+    _validate_zeroed_metadata(target_path)
+
+
+def _validate_empty_signatures(device_path: str) -> None:
+    """Reject known storage signatures without invoking a write operation."""
+    try:
+        probe = subprocess.run(
+            ["wipefs", "--no-act", "--json", "--", device_path],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=10,
+        )
+        signatures = json.loads(probe.stdout)["signatures"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("could not inspect storage signatures") from exc
+    if not isinstance(signatures, list):
+        raise ValueError("could not inspect storage signatures")
+    if signatures:
+        raise ValueError("device contains existing storage signatures")
+
+
+def _validate_zeroed_metadata(device_path: str) -> None:
+    """Read common metadata locations, including secondary BlueStore labels."""
+    try:
+        with open(device_path, "rb", buffering=0) as disk:
+            size = disk.seek(0, os.SEEK_END)
+            if size <= 0:
+                raise ValueError("could not determine block-device size")
+            # Like MicroCeph's raw disk admission, sample common metadata offsets.
+            # BlueStore may keep backup labels at 1, 10, 100 and 1000 GiB.
+            offsets = (0, 4096, 65536, 1048576, *(n * 1024**3 for n in (1, 10, 100, 1000)))
+            for offset in (*offsets, max(0, size - 4096)):
+                if offset >= size:
+                    continue
+                length = min(4096, size - offset)
+                data = os.pread(disk.fileno(), length, offset)
+                if len(data) != length:
+                    raise ValueError("could not read block-device metadata")
+                if data != bytes(length):
+                    raise ValueError("device contains non-zero data in a metadata region")
+    except OSError as exc:
+        raise ValueError("could not read block-device metadata") from exc
 
 
 def _lsblk_block_devices() -> list[dict]:

@@ -6,6 +6,7 @@
 import json
 import os
 import stat
+from subprocess import CalledProcessError
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
@@ -45,6 +46,24 @@ def test_resolve_stable_block_device_finds_matching_by_id_path():
         device = resolve_stable_block_device(attachment_path)
 
     assert device == StableDevice(path=stable_path, rdev=2048)
+
+
+@pytest.mark.parametrize(
+    "aliases", [[], ["/dev/disk/by-id/wwn-test"]], ids=["no-link", "real-link"]
+)
+def test_resolve_dot_segments_does_not_accept_volatile_device_path(aliases):
+    """A raw device spelled with a by-id prefix still needs a genuine by-id link."""
+    path = "/dev/disk/by-id/../../sdb"
+    device_stat = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=2048)
+    with (
+        patch("encrypted_device.os.stat", return_value=device_stat),
+        patch("encrypted_device.glob.glob", return_value=aliases),
+    ):
+        if aliases:
+            assert resolve_stable_block_device(path) == StableDevice(aliases[0], 2048)
+        else:
+            with pytest.raises(ValueError, match="No stable"):
+                resolve_stable_block_device(path)
 
 
 def test_validate_fresh_encryption_target_rejects_mounted_device():
@@ -144,10 +163,79 @@ def test_validate_fresh_target_requests_lsblk_tree_output():
     with (
         patch("encrypted_device.subprocess.run", side_effect=run),
         patch("builtins.open", mock_open(read_data="Filename\tType\tSize\tUsed\tPriority\n")),
+        patch("encrypted_device._validate_empty_signatures"),
+        patch("encrypted_device._validate_zeroed_metadata"),
     ):
         validate_fresh_encryption_target(path)
 
     assert commands[0] == ["lsblk", "--json", "--output", "NAME,PATH,MOUNTPOINTS"]
+
+
+@pytest.fixture
+def unused_raw_disk(tmp_path, monkeypatch):
+    """Model an unmounted raw disk while keeping content reads real and harmless."""
+    disk = tmp_path / "raw-disk"
+    with disk.open("wb") as raw:
+        raw.truncate(2 * 1024**3)
+    monkeypatch.setattr(
+        encrypted_device,
+        "_lsblk_block_devices",
+        lambda: [{"path": str(disk), "mountpoints": [None]}],
+    )
+    monkeypatch.setattr(encrypted_device, "_root_source", lambda: "/dev/root")
+    monkeypatch.setattr(encrypted_device, "_swap_sources", lambda: [])
+    return disk
+
+
+def test_fresh_target_rejects_storage_signatures(unused_raw_disk):
+    """A nonempty signature list blocks formatting even on unmounted storage."""
+    probe = SimpleNamespace(stdout='{"signatures": [{"type": "ext4"}]}')
+    with (
+        patch("encrypted_device.subprocess.run", return_value=probe),
+        pytest.raises(ValueError, match="existing storage signatures"),
+    ):
+        validate_fresh_encryption_target(str(unused_raw_disk))
+
+
+@pytest.mark.parametrize("offset", [0, 1024**3])
+def test_fresh_target_rejects_nonzero_metadata_regions(unused_raw_disk, offset):
+    """Existing data in the primary or a secondary Ceph metadata region blocks use."""
+    with unused_raw_disk.open("r+b") as disk:
+        disk.seek(offset)
+        disk.write(b"existing data")
+    probe = SimpleNamespace(stdout='{"signatures": []}')
+    with (
+        patch("encrypted_device.subprocess.run", return_value=probe),
+        pytest.raises(ValueError, match="contains non-zero data"),
+    ):
+        validate_fresh_encryption_target(str(unused_raw_disk))
+
+
+def test_fresh_target_accepts_zero_disk_after_read_only_probe(unused_raw_disk):
+    """An unused, zeroed device is accepted when the signature probe succeeds."""
+    probe = SimpleNamespace(stdout='{"signatures": []}')
+    with patch("encrypted_device.subprocess.run", return_value=probe) as run:
+        validate_fresh_encryption_target(str(unused_raw_disk))
+    assert run.call_args.args[0] == ["wipefs", "--no-act", "--json", "--", str(unused_raw_disk)]
+
+
+@pytest.mark.parametrize("stdout", ["not-json", "{}", '{"signatures": null}'])
+def test_fresh_target_rejects_unusable_signature_output(unused_raw_disk, stdout):
+    """An invalid probe output never authorizes a format."""
+    with (
+        patch("encrypted_device.subprocess.run", return_value=SimpleNamespace(stdout=stdout)),
+        pytest.raises(ValueError, match="could not inspect storage signatures"),
+    ):
+        validate_fresh_encryption_target(str(unused_raw_disk))
+
+
+def test_fresh_target_rejects_signature_probe_failure(unused_raw_disk):
+    """A signature tool error is not proof that the device is empty."""
+    with (
+        patch("encrypted_device.subprocess.run", side_effect=CalledProcessError(1, ["wipefs"])),
+        pytest.raises(ValueError, match="could not inspect storage signatures"),
+    ):
+        validate_fresh_encryption_target(str(unused_raw_disk))
 
 
 LUKS_UUID = "b46066d6-92bd-4148-adeb-f1dc40d267bb"

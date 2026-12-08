@@ -139,16 +139,24 @@ its result. In Vaultlocker mode, `add-osd` rejects unencrypted devices,
 `loop-spec`, and `wipe`; it also rejects `osd-devices`, `device-add-flags`,
 WAL/DB devices, and existing-LUKS enrollment. MicroCeph validates the target
 is stable, unmounted, not swap or root storage, and not a lower block-device
-layer before publishing a request. Before enrollment, MicroCeph checks that
-an active LUKS mapper is backed by the requested device and that the mapper
-and on-disk LUKS UUID both match the result. In role-managed mode, the unit
-must have the `storage` role to publish new requests or enroll new OSDs.
+layer before publishing a request. It refuses configured OSD devices, devices
+with storage signatures, and devices with non-zero data in sampled metadata
+regions. A clean sample is not proof that the whole device is empty: only
+offer dedicated, unused storage for fresh LUKS formatting. Before enrollment,
+MicroCeph checks that an active LUKS mapper is backed by the requested device
+and that the mapper and on-disk LUKS UUID both match the result. In role-managed
+mode, the unit must have the `storage` role to publish or enroll new requests.
 
 A missing matching result means Vaultlocker has not completed safely; investigate
 its unit status and logs rather than falling back to native `--encrypt`. If
-MicroCeph explicitly rejects an OSD add, the charm can retry during reconciliation
-once the cause is corrected. If the result of the add is unknown, the charm
-checks for an existing OSD and does not issue another add.
+MicroCeph explicitly rejects an OSD add, the charm can retry once the cause is
+corrected and no disk record remains. If the add times out or its result is
+unknown, the charm blocks that request without issuing a second add or treating
+a provisional disk record as success. The charm records add intent and confirmed
+outcomes independently of Juju's hook commit, so an interrupted hook can recover
+a recorded success without submitting the add again. Inspect the MicroCeph daemon
+logs and OSD state before attempting manual recovery of an unknown request. A
+mapper that becomes available later is rechecked on `update-status`.
 
 Do not switch the provider back to `none` or remove and recreate the integration
 while Vaultlocker-managed storage remains. Recreating the integration assigns a
