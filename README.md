@@ -102,6 +102,70 @@ Missing `declarative-placement` or `placement-rgw` capabilities fail the scenari
 
 The lifecycle test waits for observed RGW start, explicit stop, and restart, then checks that removing the provider preserves the running gateway. It also checks that control services and the enrolled OSD survive these transitions.
 
+## Vaultlocker OSD encryption
+
+When related to a Vaultlocker subordinate that implements the OS116
+`encrypted-device` contract, the charm can use Vaultlocker for fresh LUKS
+creation and key escrow. MicroCeph only publishes stable device identities and
+consumes the returned mapper path; it does not receive Vault credentials or
+keys.
+
+Before enabling this mode, select a MicroCeph snap that includes the
+[external LUKS admission and OSD startup retry fixes](https://github.com/canonical/microceph/pull/929).
+For example, amd64 revision 2187 includes both fixes, but the default
+`tentacle/stable` revision 1904 does not. Check the revision offered on the
+channel you select before attaching storage.
+
+Enable this mode before attaching OSD storage:
+
+```bash
+juju integrate microceph:encrypted-device vaultlocker:encrypted-device
+juju config microceph osd-encryption-provider=vaultlocker
+juju add-storage microceph/0 osd-standalone=<storage-provider-spec>
+```
+
+The initial implementation supports fresh encryption of Juju-attached
+`osd-standalone` storage and direct block-device `add-osd` requests. For a
+direct device, use its stable by-id path and request encryption explicitly:
+
+```bash
+juju run microceph/0 add-osd \
+  device-id=/dev/disk/by-id/wwn-0x5000c500aabbcc01 encrypt=true
+```
+
+Vaultlocker-backed `add-osd` is asynchronous: the action reports a pending
+request, and MicroCeph enrolls the returned mapper after Vaultlocker publishes
+its result. In Vaultlocker mode, `add-osd` rejects unencrypted devices,
+`loop-spec`, and `wipe`; it also rejects `osd-devices`, `device-add-flags`,
+WAL/DB devices, and existing-LUKS enrollment. MicroCeph validates the target
+is stable, unmounted, not swap or root storage, and not a lower block-device
+layer before publishing a request. It refuses configured OSD devices, devices
+with storage signatures, and devices with non-zero data in sampled metadata
+regions. A clean sample is not proof that the whole device is empty: only
+offer dedicated, unused storage for fresh LUKS formatting. Before enrollment,
+MicroCeph checks that an active LUKS mapper is backed by the requested device
+and that the mapper and on-disk LUKS UUID both match the result. In role-managed
+mode, the unit must have the `storage` role to publish or enroll new requests.
+
+A missing matching result means Vaultlocker has not completed safely; investigate
+its unit status and logs rather than falling back to native `--encrypt`. If
+MicroCeph explicitly rejects an OSD add, the charm can retry once the cause is
+corrected and no disk record remains. If the add times out or its result is
+unknown, the charm blocks that request without issuing a second add or treating
+a provisional disk record as success. The charm records add intent and confirmed
+outcomes independently of Juju's hook commit, so an interrupted hook can recover
+a recorded success without submitting the add again. Inspect the MicroCeph daemon
+logs and OSD state before attempting manual recovery of an unknown request. A
+mapper that becomes available later is rechecked on `update-status`.
+
+Do not switch the provider back to `none` or remove and recreate the integration
+while Vaultlocker-managed storage remains. Recreating the integration assigns a
+new relation ID, and the charm does not transfer existing requests to it.
+The strictly confined Vaultlocker snap owns boot-time unlock through its Pebble
+service; MicroCeph does not create legacy `vaultlocker-decrypt@` systemd units.
+Removing a request or relation does not decrypt the device or remove its
+Vault-managed key.
+
 ## Terraform module
 
 A reusable Terraform + Terragrunt module for deploying the `microceph` charm can be found in `terraform/microceph/`. See the module README for usage instructions.
