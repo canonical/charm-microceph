@@ -63,7 +63,8 @@ probe_endpoints() {
     # api.snapcraft.io answers 400 to info queries without the
     # device-series header, so the probe would never pass without it.
     check_endpoint snap-store "https://api.snapcraft.io/v2/snaps/info/lxd" -H "Snap-Device-Series: 16"
-    check_endpoint ubuntu-archive "http://archive.ubuntu.com/ubuntu/dists/"
+    # APT needs release metadata, not a directory listing.
+    check_endpoint ubuntu-archive "https://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     # api.charmhub.io/v2/charms/refresh (the endpoint `juju deploy` actually
     # calls) is POST-only and needs a signed request body; /info/<charm> is
     # a cheap GET against the same backend and fails the same way on an
