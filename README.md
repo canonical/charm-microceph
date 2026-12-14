@@ -112,9 +112,9 @@ keys.
 
 Before enabling this mode, select a MicroCeph snap that includes the
 [external LUKS admission and OSD startup retry fixes](https://github.com/canonical/microceph/pull/929).
-For example, amd64 revision 2187 includes both fixes, but the default
-`tentacle/stable` revision 1904 does not. Check the revision offered on the
-channel you select before attaching storage.
+The charm checks the installed snap for the bundled `wipefs` probe and OSD
+startup retry loop before publishing a fresh request. For example, amd64
+revision 2201 includes both changes. Revision 1904 lacks them.
 
 Enable this mode before attaching OSD storage:
 
@@ -142,10 +142,15 @@ is stable, unmounted, not swap or root storage, and not a lower block-device
 layer before publishing a request. It refuses configured OSD devices, devices
 with storage signatures, and devices with non-zero data in sampled metadata
 regions. A clean sample is not proof that the whole device is empty: only
-offer dedicated, unused storage for fresh LUKS formatting. Before enrollment,
-MicroCeph checks that an active LUKS mapper is backed by the requested device
-and that the mapper and on-disk LUKS UUID both match the result. In role-managed
-mode, the unit must have the `storage` role to publish or enroll new requests.
+offer dedicated, unused storage for fresh LUKS formatting. Keep it exclusively
+assigned to the unit while the request is outstanding. Vaultlocker can act
+later, for example when Vault becomes available. Detaching Juju storage
+withdraws the request even if OSD cleanup fails. Withdrawal cannot cancel
+formatting already underway. Direct action disks have no Juju detach event.
+
+Before enrollment, MicroCeph checks that the requested disk backs the active
+mapper and that both LUKS UUIDs match the result. In role-managed mode, the
+unit must have the `storage` role to publish or enroll new requests.
 
 A missing matching result means Vaultlocker has not completed safely; investigate
 its unit status and logs rather than falling back to native `--encrypt`. If
@@ -160,7 +165,12 @@ mapper that becomes available later is rechecked on `update-status`.
 
 Do not switch the provider back to `none` or remove and recreate the integration
 while Vaultlocker-managed storage remains. Recreating the integration assigns a
-new relation ID, and the charm does not transfer existing requests to it.
+new relation ID. The charm stays blocked and sends no old requests, even for
+the same application. An open mapper cannot establish whether Vaultlocker can
+still retrieve the original key and unlock the disk at boot. Clearing the block
+safely requires Vaultlocker to verify key access and boot registration for the
+original LUKS UUID without formatting the device.
+
 The strictly confined Vaultlocker snap owns boot-time unlock through its Pebble
 service; MicroCeph does not create legacy `vaultlocker-decrypt@` systemd units.
 Removing a request or relation does not decrypt the device or remove its

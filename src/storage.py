@@ -259,8 +259,8 @@ class StorageHandler(Object):
             )
             return
 
+        self._check_vaultlocker_requests(relation)
         self._clean_stale_osd_data()
-        self._assert_vaultlocker_relation_is_unchanged(relation)
         issues = []
         with self._stage_vaultlocker_requests():
             requested_paths, pending_paths = self._reconcile_vaultlocker_storage_requests(
@@ -297,15 +297,17 @@ class StorageHandler(Object):
                 self._stored.vaultlocker_devices.pop(key)
             raise
 
-    def _assert_vaultlocker_relation_is_unchanged(self, relation) -> None:
-        """Ensure durable requests are never transferred to a new provider relation."""
-        if any(
-            request.get("relation_id") != relation.id
-            for request in self._stored.vaultlocker_devices.values()
-        ):
-            raise sunbeam_guard.BlockedExceptionError(
-                "Vaultlocker relation changed while OSD storage is managed"
-            )
+    def _check_vaultlocker_requests(self, relation) -> None:
+        """Never replay requests after withdrawal or relation replacement."""
+        for request in self._stored.vaultlocker_devices.values():
+            if request.get("relation_id") != relation.id:
+                raise sunbeam_guard.BlockedExceptionError(
+                    "Vaultlocker relation changed while OSD storage is managed"
+                )
+            if request.get("withdrawn"):
+                raise sunbeam_guard.BlockedExceptionError(
+                    "Vaultlocker request withdrawn; check disk ownership and OSD cleanup"
+                )
 
     def _reconcile_vaultlocker_storage_requests(
         self, relation, results: dict, issues: list
@@ -452,6 +454,7 @@ class StorageHandler(Object):
     def _assert_vaultlocker_attachment_is_unchanged(self, request: dict, stable_device) -> None:
         """Ensure Juju has not replaced a device while it is being provisioned."""
         if request["rdev"] != stable_device.rdev or request["request_path"] != stable_device.path:
+            self._withdraw_vaultlocker_request(request)
             raise sunbeam_guard.BlockedExceptionError(
                 "Juju storage attachment changed during Vaultlocker provisioning"
             )
@@ -612,7 +615,6 @@ class StorageHandler(Object):
         self, relation, action_paths: set[str] | None = None
     ) -> None:
         """Validate every newly advertised target at the point of publication."""
-        self._assert_vaultlocker_relation_is_unchanged(relation)
         raw = relation.data[self.model.unit].get(DEVICE_REQUESTS_FIELD, "{}")
         published = {request.target for request in parse_device_requests(raw)}
         devices = [
@@ -629,6 +631,10 @@ class StorageHandler(Object):
 
     def _validate_new_vaultlocker_requests(self, requests: list[dict]) -> None:
         """Fail closed if a new target is changed, configured in Ceph, or non-pristine."""
+        if not microceph.supports_external_luks():
+            raise sunbeam_guard.BlockedExceptionError(
+                "Install a MicroCeph snap with external LUKS support and OSD startup retry"
+            )
         try:
             disks = microceph.list_disk_cmd(host_only=True)["ConfiguredDisks"]
             configured = {os.path.realpath(disk["path"]) for disk in disks}
@@ -653,11 +659,9 @@ class StorageHandler(Object):
                 )
             self._validate_vaultlocker_fresh_target(path)
 
-    def _withdraw_vaultlocker_request(self, storage_name: str) -> None:
-        """Remove only the detached request from the relation that received it."""
-        request = self._stored.vaultlocker_devices.pop(storage_name, None)
-        if request is None:
-            return
+    def _withdraw_vaultlocker_request(self, request: dict) -> None:
+        """Revoke format authorization independently of OSD recovery and cleanup."""
+        request["withdrawn"] = True
         relation = self.charm.model.get_relation(self.encrypted_device_relation)
         if relation is None or relation.id != request.get("relation_id"):
             return
@@ -703,16 +707,15 @@ class StorageHandler(Object):
 
         logger.debug(f"OSD ID for: {storage_name} is {osd_num}")
         request = self._stored.vaultlocker_devices.get(storage_name)
-        if osd_num is None and request:
-            try:
-                osd_num = self._recover_detaching_vaultlocker_osd(storage_name, request)
-            except sunbeam_guard.BlockedExceptionError as exc:
-                self.storage_status.set(exc.to_status())
-                return
+        if request:
+            self._withdraw_vaultlocker_request(request)
+            if osd_num is None:
+                with sunbeam_guard.guard(self._storage_guard, self.name):
+                    osd_num = self._recover_detaching_vaultlocker_osd(storage_name, request)
+                    if osd_num is None:
+                        self._stored.vaultlocker_devices.pop(storage_name)
 
         if osd_num is None:
-            if request:
-                self._withdraw_vaultlocker_request(storage_name)
             return
 
         # Whole-application teardown: when the entire application is being removed
@@ -726,7 +729,7 @@ class StorageHandler(Object):
         with sunbeam_guard.guard(self._storage_guard, self.name):
             try:
                 self.remove_osd(osd_num)
-                self._withdraw_vaultlocker_request(storage_name)
+                self._stored.vaultlocker_devices.pop(storage_name, None)
                 self._restore_ready_workload_status()
             except CalledProcessError as e:
                 err_msg = self._error_message(e)
@@ -739,8 +742,12 @@ class StorageHandler(Object):
                     # Forcefully remove the OSD because Juju WILL deprovision storage.
                     # Its Vaultlocker request must be removed as well.
                     self.remove_osd(osd_num, force=True)
-                    self._withdraw_vaultlocker_request(storage_name)
+                    self._stored.vaultlocker_devices.pop(storage_name, None)
                     raise sunbeam_guard.BlockedExceptionError(warning)
+                if request:
+                    raise sunbeam_guard.BlockedExceptionError(
+                        f"Failed to remove osd.{osd_num} for detached {storage_name}: {err_msg}"
+                    ) from e
 
     def _recover_detaching_vaultlocker_osd(self, storage_name: str, request: dict) -> int | None:
         """Identify the mapper-backed OSD even if its add hook was interrupted."""
@@ -806,7 +813,7 @@ class StorageHandler(Object):
 
         try:
             with self._stage_vaultlocker_requests():
-                self._assert_vaultlocker_relation_is_unchanged(relation)
+                self._check_vaultlocker_requests(relation)
                 requests = self._vaultlocker_action_requests_for_devices(device_ids, relation)
                 self._publish_vaultlocker_requests(
                     relation, {request["request_path"] for request in requests}
@@ -890,6 +897,7 @@ class StorageHandler(Object):
                 request["rdev"] != stable_device.rdev
                 or request["request_path"] != stable_device.path
             ):
+                self._withdraw_vaultlocker_request(request)
                 raise sunbeam_guard.BlockedExceptionError(
                     "add-osd device changed during Vaultlocker provisioning"
                 )

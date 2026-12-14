@@ -49,6 +49,14 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         self.addCleanup(agent.cleanup)
         self._test_charm_dir = Path(agent.name) / "charm"
         self._test_charm_dir.mkdir()
+        self.snap = Path(agent.name) / "snap"
+        (self.snap / "bin").mkdir(parents=True)
+        (self.snap / "bin/wipefs").touch()
+        (self.snap / "commands").mkdir()
+        (self.snap / "commands/osd.start").write_text("retry_pending=true")
+        snap = patch("microceph._MICROCEPH_SNAP", self.snap)
+        snap.start()
+        self.addCleanup(snap.stop)
         self._start_harness()
         disks = patch("storage.microceph.list_disk_cmd", return_value={"ConfiguredDisks": []})
         disks.start()
@@ -744,6 +752,100 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         assert request["phase"] == "requested"
         ensure_dm_crypt.assert_not_called()
         enroll_disks.assert_not_called()
+
+    def _attach_scratch_disk(self):
+        """Attach a dedicated blank disk using the real storage and relation events."""
+        relation = self._add_vaultlocker_relation()
+        storage = self.harness.add_storage("osd-standalone")[0]
+        target = StableDevice("/dev/disk/by-id/scratch", 2048)
+        attached = self.enterContext(
+            patch.object(self.storage, "juju_storage_list", return_value=[])
+        )
+        self.enterContext(patch.object(self.storage, "juju_storage_get", return_value=target.path))
+        self.enterContext(patch("storage.resolve_stable_block_device", return_value=target))
+        self.enterContext(patch("storage.validate_fresh_encryption_target"))
+        self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
+        attached.return_value = [storage]
+        self.harness.attach_storage(storage)
+        return relation, storage, target
+
+    def test_attachment_requires_external_luks_support(self):
+        """An older snap must not leave a format request or a staged record."""
+        (self.snap / "bin/wipefs").unlink()
+        relation, _, _ = self._attach_scratch_disk()
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert not json.loads(data.get("device_requests", "{}"))
+        assert not self.storage._stored.vaultlocker_devices
+        status = self.storage.storage_status.status
+        assert isinstance(status, BlockedStatus)
+        assert "external LUKS" in status.message
+
+    def test_action_requires_osd_boot_retry(self):
+        """Admission alone is insufficient if a late mapper strands the OSD."""
+        (self.snap / "commands/osd.start").write_text("sleep infinity")
+        relation = self._add_joined_vaultlocker_relation()
+        target = StableDevice("/dev/disk/by-id/scratch", 2048)
+        with (
+            patch.object(self.storage, "juju_storage_list", return_value=[]),
+            patch("storage.resolve_stable_block_device", return_value=target),
+            patch("storage.validate_fresh_encryption_target"),
+        ):
+            self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
+            event = self._request_direct_encryption(target.path)
+
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert not json.loads(data.get("device_requests", "{}"))
+        assert not self.storage._stored.vaultlocker_devices
+        assert "external LUKS" in event.fail.call_args.args[0]
+
+    def test_detach_with_unreadable_checkpoint_revokes_request_across_retries(self):
+        """A damaged journal requires recovery, never another format request."""
+        relation, storage, target = self._attach_scratch_disk()
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert json.loads(data["device_requests"]) == {target.path: {}}
+        with patch("storage.read_checkpoint", side_effect=OSError):
+            self.harness.detach_storage(storage)
+        assert json.loads(data["device_requests"]) == {}
+        assert "checkpoint" in self.storage.storage_status.status.message
+        with (
+            patch.object(self.storage, "juju_storage_list", return_value=[]),
+            patch("storage.microceph.enroll_vaultlocker_mapper") as add,
+        ):
+            self.harness.update_relation_data(relation, "vaultlocker/0", {"device_results": "{}"})
+            self.harness.charm.on.update_status.emit()
+
+        assert json.loads(data["device_requests"]) == {}
+        assert self.storage._stored.vaultlocker_devices[storage]["request_path"] == target.path
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
+        add.assert_not_called()
+
+    def test_failed_osd_removal_revokes_request_but_keeps_recovery_state(self):
+        """A removal failure must not authorize the provider to reuse the disk."""
+        relation = self._add_vaultlocker_relation()
+        storage = "osd-standalone/0"
+        target = "/dev/disk/by-id/scratch"
+        self.storage._stored.osd_data = {0: {"disk": storage}}
+        self.storage._stored.vaultlocker_devices = {
+            storage: {"request_path": target, "relation_id": relation, "phase": "enrolled"}
+        }
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        self.harness.update_relation_data(
+            relation, self.harness.model.unit.name, {"device_requests": json.dumps({target: {}})}
+        )
+        event = MagicMock()
+        event.storage.full_id = storage
+        with (
+            patch("storage.utils.is_departing", return_value=False),
+            patch(
+                "storage.microceph.remove_disk_cmd", side_effect=CalledProcessError(1, "remove")
+            ),
+        ):
+            self.storage._on_storage_detaching(event)
+
+        assert json.loads(data["device_requests"]) == {}
+        assert self.storage._stored.osd_data[0]["disk"] == storage
+        assert self.storage._stored.vaultlocker_devices[storage]["phase"] == "enrolled"
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
 
     def test_detaching_pending_storage_withdraws_vaultlocker_request(self):
         """Detaching before a result withdraws the uncompleted request."""
@@ -1556,71 +1658,64 @@ class TestVaultlockerStorage(testbase.TestBaseCharm):
         assert status.message == "The same block device is already requested through Vaultlocker"
 
     def test_changed_vaultlocker_relation_blocks_managed_storage(self):
-        """A request cannot be transferred to a different Vaultlocker application."""
-        relation_id = self._add_vaultlocker_relation()
-        stable_path = "/dev/disk/by-id/wwn-0x5000c500aabbcc01"
-        self.storage._stored.vaultlocker_devices = {
-            "osd-standalone/0": {
-                "request_path": stable_path,
-                "rdev": 2048,
-                "relation_id": relation_id + 1,
-                "phase": "enrolled",
-                "mapper_path": "/dev/mapper/crypt-a1",
-                "luks_uuid": "a1",
-            }
-        }
-        self.storage._stored.osd_data = {5: {"disk": "osd-standalone/0"}}
-
+        """Returning to the same app must not transfer pending or ambiguous requests."""
+        original = self._add_joined_vaultlocker_relation()
+        first = StableDevice("/dev/disk/by-id/pending", 2048)
+        second = StableDevice("/dev/disk/by-id/unknown", 2049)
+        result = json.dumps(
+            {second.path: {"mapper_path": "/dev/mapper/crypt-test", "luks_uuid": "a1"}}
+        )
         with (
-            patch.object(self.storage, "_clean_stale_osd_data"),
-            patch.object(
-                self.storage,
-                "_fetch_filtered_storages",
-                return_value=["osd-standalone/0"],
-            ),
-            patch.object(self.storage, "juju_storage_get", return_value="/dev/vdb"),
+            patch.object(self.storage, "juju_storage_list", return_value=[]),
             patch(
                 "storage.resolve_stable_block_device",
-                return_value=StableDevice(path=stable_path, rdev=2048),
+                side_effect={first.path: first, second.path: second}.__getitem__,
             ),
+            patch("storage.validate_fresh_encryption_target"),
+            patch("storage.validate_mapper_block_device"),
+            patch("storage.microceph.ensure_dm_crypt"),
+            patch("storage.microceph.enroll_vaultlocker_mapper", side_effect=ReadTimeout) as add,
         ):
             self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
+            self._request_direct_encryption(first.path, second.path).fail.assert_not_called()
+            self.harness.update_relation_data(
+                original, "vaultlocker/0", {"device_results": result}
+            )
+            self.harness.remove_relation(original)
+            replacement = self._add_vaultlocker_relation()
+            self.harness.update_relation_data(
+                replacement, "vaultlocker/0", {"device_results": result}
+            )
+            self.harness.charm.on.update_status.emit()
+            retry = self._request_direct_encryption(first.path)
 
+        data = self.harness.get_relation_data(replacement, self.harness.model.unit.name)
+        assert not json.loads(data.get("device_requests", "{}"))
+        add.assert_called_once_with("/dev/mapper/crypt-test")
+        requests = self.storage._stored.vaultlocker_devices
+        assert requests[f"add-osd:{first.path}"]["phase"] == "requested"
+        assert requests[f"add-osd:{second.path}"]["phase"] == "enrolling"
         status = self.storage.storage_status.status
         assert isinstance(status, BlockedStatus)
         assert status.message == "Vaultlocker relation changed while OSD storage is managed"
+        retry.fail.assert_called_once_with(status.message)
 
     def test_changed_attachment_identity_blocks_pending_vaultlocker_request(self):
         """A stable symlink that now resolves to another disk is never reused."""
-        relation_id = self._add_vaultlocker_relation()
-        stable_path = "/dev/disk/by-id/wwn-0x5000c500aabbcc01"
-        self.storage._stored.vaultlocker_devices = {
-            "osd-standalone/0": {
-                "request_path": stable_path,
-                "rdev": 2048,
-                "relation_id": relation_id,
-                "phase": "requested",
-            }
-        }
-
-        with (
-            patch.object(self.storage, "_clean_stale_osd_data"),
-            patch.object(
-                self.storage,
-                "_fetch_filtered_storages",
-                return_value=["osd-standalone/0"],
-            ),
-            patch.object(self.storage, "juju_storage_get", return_value="/dev/vdb"),
-            patch(
-                "storage.resolve_stable_block_device",
-                return_value=StableDevice(path=stable_path, rdev=4096),
-            ),
-        ):
-            self.harness.update_config({"osd-encryption-provider": "vaultlocker"})
-
+        relation, _, target = self._attach_scratch_disk()
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert json.loads(data["device_requests"]) == {target.path: {}}
+        replacement = StableDevice(target.path, 4096)
+        with patch("storage.resolve_stable_block_device", return_value=replacement):
+            self.harness.charm.on.update_status.emit()
         status = self.storage.storage_status.status
         assert isinstance(status, BlockedStatus)
         assert status.message == "Juju storage attachment changed during Vaultlocker provisioning"
+        assert json.loads(data["device_requests"]) == {}
+
+        self.harness.charm.on.update_status.emit()
+        assert json.loads(data["device_requests"]) == {}
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
 
     def test_completed_result_remains_persisted_when_provider_data_is_temporarily_empty(self):
         """A later empty result map does not repeat or forget completed enrollment."""

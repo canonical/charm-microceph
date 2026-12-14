@@ -19,6 +19,7 @@
 import json
 import logging
 import subprocess
+from pathlib import Path
 from socket import gethostname
 
 import requests
@@ -35,6 +36,8 @@ from microceph_client import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MICROCEPH_SNAP = Path("/snap/microceph/current")
 
 MAJOR_VERSIONS = {
     "17": "quincy",
@@ -461,6 +464,20 @@ def add_osd_cmd(
         cmd.append("--encrypt")
 
     utils.run_cmd(cmd, timeout=900)
+
+
+def supports_external_luks() -> bool:
+    """Check the installed snap for external mapper admission and late OSD startup."""
+    # microceph#929 shipped wipefs and the OSD retry loop together, without
+    # an API capability. Check both in the same revision, even during refresh.
+    try:
+        root = _MICROCEPH_SNAP.resolve(strict=True)
+        return (root / "bin/wipefs").is_file() and "retry_pending=true" in (
+            root / "commands/osd.start"
+        ).read_text()
+    except OSError as exc:
+        logger.warning("Cannot inspect installed MicroCeph snap: %s", exc)
+        return False
 
 
 def ensure_dm_crypt() -> None:
