@@ -1,3 +1,5 @@
+cluster-snap-refresh:
+  description: Start a rolling MicroCeph snap refresh on the current channel. Run on the leader.
 list-disks:
   description: |
     List OSDs on the cluster and unpartitioned disks on the

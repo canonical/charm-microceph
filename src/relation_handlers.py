@@ -210,26 +210,22 @@ class MicroClusterPeers(OperatorPeers):
         # Do nothing or raise an event to charm?
         pass
 
-    def set_upgrade_info(self, nonce: str, channel: str, nodes: List[str]) -> None:
-        """Set upgrade info in app data."""
-        self.set_app_data(
-            {
-                "upgrade-info": json.dumps(
-                    {
-                        "nonce": nonce,
-                        "nodes": nodes,
-                        "channel": channel,
-                    }
-                )
-            }
-        )
+    def set_upgrade_info(
+        self, nonce: str, channel: str, nodes: List[str], retry_token: str | None = None
+    ) -> None:
+        """Set upgrade info in app data; a retry token marks an action rollout."""
+        plan = {"nonce": nonce, "nodes": nodes, "channel": channel}
+        if retry_token:
+            plan["retry-token"] = retry_token
+        self.set_app_data({"upgrade-info": json.dumps(plan)})
 
     def get_upgrade_info(self) -> Dict:
         """Get upgrade info from app data."""
         s = self.get_app_data("upgrade-info")
         if not s:
             return {}
-        return json.loads(s)
+        plan = json.loads(s)
+        return plan if plan.get("nodes") else {}
 
     def clear_upgrade_info(self) -> None:
         """Clear upgrade info from app data."""
@@ -255,19 +251,15 @@ class MicroClusterPeers(OperatorPeers):
             return
         logger.debug(f"Upgrade done for {event.unit.name}, {nonce}")
 
-        # Remove the node from the list of nodes to upgrade
-        nodes = upgrade_info["nodes"][:]
-        try:
-            nodes.remove(event.unit.name)
-        except ValueError:
-            logger.warning(f"upgrade done: {event.unit.name} not in upgrade list")
-            return
+        if upgrade_info["nodes"][0] == event.unit.name:
+            self.advance_upgrade(upgrade_info)
+
+    def advance_upgrade(self, plan: Dict) -> None:
+        """Remove the completed head of the rollout and preserve the retry token."""
+        nodes = plan["nodes"][1:]
         if nodes:
-            # Still nodes left to upgrade, set remaining nodes in app data
-            logger.debug(f"set_upgrade_info for: {nodes}")
-            self.set_upgrade_info(nonce, upgrade_info["channel"], nodes)
+            self.set_upgrade_info(plan["nonce"], plan["channel"], nodes, plan.get("retry-token"))
         else:
-            logger.debug(f"no more nodes for {nonce}, clear_upgrade_info")
             self.clear_upgrade_info()
 
     def _rel_changed_leader(self, event: EventBase) -> None:

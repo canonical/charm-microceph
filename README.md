@@ -21,6 +21,26 @@ Ceph cluster with [Juju](https://juju.is/).
 Please visit [charmhub](https://charmhub.io/microceph) for documentation and instructions
 on consuming charmed MicroCeph.
 
+## Minor snap upgrades
+
+Run `juju run microceph/leader cluster-snap-refresh` to refresh the MicroCeph snap
+without changing `snap-channel` or lifting the automatic refresh hold.
+
+The action refreshes the leader first, then hands off to the existing rolling
+upgrade process. The action can finish before the peers do. Each unit refreshes
+to the revision available in the channel when its turn comes.
+
+Before refreshing, each unit shows **Waiting** if it needs to wait for `HEALTH_OK`
+(up to 5 minutes). It then shows **Maintenance** while refreshing and verifying
+Ceph recovery (up to 15 minutes for three consecutive healthy checks). Recovery
+within either window lets the rollout continue automatically.
+
+If a check times out or the refresh fails, the affected unit shows **Blocked** and
+no later unit starts. Fix the underlying problem, wait for `HEALTH_OK`, then rerun
+`cluster-snap-refresh` on the leader to retry the paused unit without revisiting
+units that completed their turns. Use `juju status` and the unit logs to monitor
+progress. Avoid scaling the cluster or manually refreshing snaps during the rollout.
+
 ## Availability zones
 
 The charm configures MicroCeph with Juju availability zones (AZs)
