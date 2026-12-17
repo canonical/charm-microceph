@@ -55,6 +55,7 @@ from microceph_client import DiskAddRejected, RemoteException
 from vaultlocker_enrollment import read_checkpoint, write_checkpoint
 
 logger = logging.getLogger(__name__)
+_VAULTLOCKER_WAITING = "Waiting for Vaultlocker to prepare OSD storage"
 _VAULTLOCKER_ENROLLMENT_UNKNOWN = (
     "Vaultlocker OSD enrollment outcome is unknown; not retrying disk add"
 )
@@ -345,19 +346,20 @@ class StorageHandler(Object):
                 continue
 
             request_path = request["request_path"]
-            result = results.get(request_path)
-            if request.get("phase") == "enrolled":
-                with self._collect_vaultlocker_result_issue(issues):
-                    self._assert_completed_vaultlocker_result_is_unchanged(request, results)
-                continue
-            if result is None:
-                requested_paths.append(request_path)
-                pending_paths.append(request_path)
-                continue
-
             with self._collect_vaultlocker_result_issue(issues):
-                self._consume_vaultlocker_result(request_key, request, result)
-            requested_paths.append(request_path)
+                if request.get("phase") == "enrolled":
+                    self._assert_completed_vaultlocker_result_is_unchanged(request, results)
+                    continue
+                # Direct requests have no Juju attachment event to signal replacement.
+                if request["phase"] == "requested":
+                    device = self._resolve_vaultlocker_stable_device(request_path)
+                    self._assert_vaultlocker_device_is_unchanged(request, device)
+                requested_paths.append(request_path)
+                result = results.get(request_path)
+                if result is None:
+                    pending_paths.append(request_path)
+                else:
+                    self._consume_vaultlocker_result(request_key, request, result)
         return requested_paths, pending_paths
 
     def _reconcile_vaultlocker_storage(
@@ -374,13 +376,14 @@ class StorageHandler(Object):
                 self._assert_completed_vaultlocker_result_is_unchanged(request, results)
             return None, False
 
-        if request is None:
-            # Stage and publish the request before trusting a provider result for it.
-            request = self._vaultlocker_request_for_storage(storage_name, relation)
-            return request["request_path"], True
-
-        request = self._vaultlocker_request_for_storage(storage_name, relation)
+        is_new = request is None
+        attachment_path = self.juju_storage_get(storage_id=storage_name, attribute="location")
+        device = self._resolve_vaultlocker_stable_device(attachment_path)
+        request = self._vaultlocker_request(storage_name, device, relation)
         request_path = request["request_path"]
+        if is_new:
+            # Publish before trusting a provider result for a new attachment.
+            return request_path, True
         result = results.get(request_path)
         if result is None:
             return request_path, True
@@ -401,16 +404,16 @@ class StorageHandler(Object):
         if result is not None:
             self._assert_vaultlocker_result_is_unchanged(request, result, completed=True)
 
-    def _vaultlocker_request_for_storage(self, storage_name: str, relation) -> dict:
-        """Return the immutable request state for an attached storage device."""
-        attachment_path = self.juju_storage_get(storage_id=storage_name, attribute="location")
-        stable_device = self._resolve_vaultlocker_stable_device(attachment_path)
-        request = self._stored.vaultlocker_devices.get(storage_name)
+    def _vaultlocker_request(
+        self, key: str, stable_device: StableDevice, relation, *, direct: bool = False
+    ) -> dict:
+        """Record one immutable device identity for an attachment or direct request."""
+        request = self._stored.vaultlocker_devices.get(key)
         if request is not None:
-            self._assert_vaultlocker_attachment_is_unchanged(request, stable_device)
+            self._assert_vaultlocker_device_is_unchanged(request, stable_device)
             return request
 
-        self._assert_vaultlocker_device_is_unique(storage_name, stable_device.rdev)
+        self._assert_vaultlocker_device_is_unique(key, stable_device.rdev)
         request = {
             "request_path": stable_device.path,
             "rdev": stable_device.rdev,
@@ -418,7 +421,9 @@ class StorageHandler(Object):
             "request_id": uuid4().hex,
             "phase": "requested",
         }
-        self._stored.vaultlocker_devices[storage_name] = request
+        if direct:
+            request["source"] = "add-osd"
+        self._stored.vaultlocker_devices[key] = request
         return request
 
     def _resolve_vaultlocker_stable_device(self, attachment_path: str):
@@ -451,12 +456,17 @@ class StorageHandler(Object):
                 "The same block device is already requested through Vaultlocker"
             )
 
-    def _assert_vaultlocker_attachment_is_unchanged(self, request: dict, stable_device) -> None:
-        """Ensure Juju has not replaced a device while it is being provisioned."""
+    def _assert_vaultlocker_device_is_unchanged(self, request: dict, stable_device) -> None:
+        """Revoke a format request if its target identity changes."""
         if request["rdev"] != stable_device.rdev or request["request_path"] != stable_device.path:
             self._withdraw_vaultlocker_request(request)
+            source = (
+                "add-osd device"
+                if request.get("source") == "add-osd"
+                else "Juju storage attachment"
+            )
             raise sunbeam_guard.BlockedExceptionError(
-                "Juju storage attachment changed during Vaultlocker provisioning"
+                f"{source} changed during Vaultlocker provisioning"
             )
 
     def _consume_vaultlocker_result(self, storage_name: str, request: dict, result) -> None:
@@ -600,13 +610,14 @@ class StorageHandler(Object):
         pending_paths: list,
     ) -> None:
         """Set a storage status that reflects relation request completion."""
+        if any(r["phase"] == "enrolling" for r in self._stored.vaultlocker_devices.values()):
+            self.storage_status.set(BlockedStatus(_VAULTLOCKER_ENROLLMENT_UNKNOWN))
+            return
         if not requested_paths:
             self.storage_status.set(ActiveStatus(""))
             return
         if pending_paths:
-            self.storage_status.set(
-                WaitingStatus("Waiting for Vaultlocker to prepare OSD storage")
-            )
+            self.storage_status.set(WaitingStatus(_VAULTLOCKER_WAITING))
             return
         self.storage_status.set(ActiveStatus(""))
         self._restore_ready_workload_status()
@@ -620,7 +631,8 @@ class StorageHandler(Object):
         devices = [
             request
             for request in self._stored.vaultlocker_devices.values()
-            if action_paths is None or request["request_path"] in action_paths | published
+            if not request.get("withdrawn")
+            and (action_paths is None or request["request_path"] in action_paths | published)
         ]
         new_devices = [request for request in devices if request["request_path"] not in published]
         if new_devices:
@@ -652,7 +664,7 @@ class StorageHandler(Object):
         for request in requests:
             path = request["request_path"]
             stable_device = self._resolve_vaultlocker_stable_device(path)
-            self._assert_vaultlocker_attachment_is_unchanged(request, stable_device)
+            self._assert_vaultlocker_device_is_unchanged(request, stable_device)
             if os.path.realpath(path) in configured:
                 raise sunbeam_guard.BlockedExceptionError(
                     "OSD storage is already configured in MicroCeph"
@@ -713,7 +725,7 @@ class StorageHandler(Object):
                 with sunbeam_guard.guard(self._storage_guard, self.name):
                     osd_num = self._recover_detaching_vaultlocker_osd(storage_name, request)
                     if osd_num is None:
-                        self._stored.vaultlocker_devices.pop(storage_name)
+                        self._forget_detached_request(storage_name)
 
         if osd_num is None:
             return
@@ -729,7 +741,7 @@ class StorageHandler(Object):
         with sunbeam_guard.guard(self._storage_guard, self.name):
             try:
                 self.remove_osd(osd_num)
-                self._stored.vaultlocker_devices.pop(storage_name, None)
+                self._forget_detached_request(storage_name)
                 self._restore_ready_workload_status()
             except CalledProcessError as e:
                 err_msg = self._error_message(e)
@@ -742,12 +754,20 @@ class StorageHandler(Object):
                     # Forcefully remove the OSD because Juju WILL deprovision storage.
                     # Its Vaultlocker request must be removed as well.
                     self.remove_osd(osd_num, force=True)
-                    self._stored.vaultlocker_devices.pop(storage_name, None)
+                    self._forget_detached_request(storage_name)
                     raise sunbeam_guard.BlockedExceptionError(warning)
                 if request:
                     raise sunbeam_guard.BlockedExceptionError(
                         f"Failed to remove osd.{osd_num} for detached {storage_name}: {err_msg}"
                     ) from e
+
+    def _forget_detached_request(self, storage_name: str) -> None:
+        """Clear only the provider wait resolved by the last successful detach."""
+        request = self._stored.vaultlocker_devices.pop(storage_name, None)
+        if request is None or self._stored.vaultlocker_devices:
+            return
+        if self.storage_status.status == WaitingStatus(_VAULTLOCKER_WAITING):
+            self.storage_status.set(ActiveStatus(""))
 
     def _recover_detaching_vaultlocker_osd(self, storage_name: str, request: dict) -> int | None:
         """Identify the mapper-backed OSD even if its add hook was interrupted."""
@@ -757,6 +777,10 @@ class StorageHandler(Object):
         if not mapper_path:
             return None
         osd_num = self._get_vaultlocker_mapper_osd_id(mapper_path)
+        if osd_num is None and request["phase"] == "add-succeeded":
+            raise sunbeam_guard.BlockedExceptionError(
+                f"Cannot identify the confirmed Vaultlocker OSD for detached {storage_name}"
+            )
         if osd_num is not None:
             self._stored.osd_data[osd_num] = {"disk": storage_name}
         return osd_num
@@ -877,7 +901,11 @@ class StorageHandler(Object):
         requests = []
         request_paths = set()
         for device_id in device_ids:
-            request = self._vaultlocker_action_request_for_device(device_id, relation)
+            device = self._resolve_vaultlocker_stable_device(device_id)
+            key = f"{self.vaultlocker_action_prefix}{device.path}"
+            request = self._vaultlocker_request(key, device, relation, direct=True)
+            if request["phase"] == "enrolling":
+                raise sunbeam_guard.BlockedExceptionError(_VAULTLOCKER_ENROLLMENT_UNKNOWN)
             request_path = request["request_path"]
             if request_path in request_paths:
                 raise sunbeam_guard.BlockedExceptionError(
@@ -886,34 +914,6 @@ class StorageHandler(Object):
             request_paths.add(request_path)
             requests.append(request)
         return requests
-
-    def _vaultlocker_action_request_for_device(self, device_id: str, relation) -> dict:
-        """Create or return the immutable Vaultlocker request for an action device."""
-        stable_device = self._resolve_vaultlocker_stable_device(device_id)
-        request_key = f"{self.vaultlocker_action_prefix}{stable_device.path}"
-        request = self._stored.vaultlocker_devices.get(request_key)
-        if request is not None:
-            if (
-                request["rdev"] != stable_device.rdev
-                or request["request_path"] != stable_device.path
-            ):
-                self._withdraw_vaultlocker_request(request)
-                raise sunbeam_guard.BlockedExceptionError(
-                    "add-osd device changed during Vaultlocker provisioning"
-                )
-            return request
-
-        self._assert_vaultlocker_device_is_unique(request_key, stable_device.rdev)
-        request = {
-            "request_path": stable_device.path,
-            "rdev": stable_device.rdev,
-            "relation_id": relation.id,
-            "request_id": uuid4().hex,
-            "phase": "requested",
-            "source": "add-osd",
-        }
-        self._stored.vaultlocker_devices[request_key] = request
-        return request
 
     def _add_osd_action(self, event: ActionEvent):
         """Add OSD disks to microceph."""

@@ -77,6 +77,13 @@ class VaultlockerTestCase(testbase.TestBaseCharm):
         self.harness.attach_storage(storage)
         return relation, storage, target
 
+    def _return_mapper(self, relation, target):
+        result = {target.path: {"mapper_path": "/dev/mapper/crypt-test", "luks_uuid": "a1"}}
+        with patch("storage.validate_mapper_block_device"), patch("microceph.ensure_dm_crypt"):
+            self.harness.update_relation_data(
+                relation, "vaultlocker/0", {"device_results": json.dumps(result)}
+            )
+
 
 class TestVaultlockerConfiguration(VaultlockerTestCase):
     def test_disabling_vaultlocker_with_managed_osd_storage_blocks(self):
@@ -212,6 +219,42 @@ class TestVaultlockerConfiguration(VaultlockerTestCase):
 
 
 class TestVaultlockerActions(VaultlockerTestCase):
+    def _publish_scratch_disk(self):
+        relation = self._enable_direct_actions()
+        target = StableDevice("/dev/disk/by-id/scratch", 2048)
+        resolve = self.enterContext(
+            patch("storage.resolve_stable_block_device", return_value=target)
+        )
+        self.enterContext(patch("storage.validate_fresh_encryption_target"))
+        self._request_direct_encryption(target.path).fail.assert_not_called()
+        return relation, target, resolve
+
+    def test_pending_action_withdraws_replaced_target_on_update_status(self):
+        """A replacement must lose format authorization without another add-osd call."""
+        relation, target, resolve = self._publish_scratch_disk()
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert json.loads(data["device_requests"]) == {target.path: {}}
+        resolve.return_value = StableDevice(target.path, 4096)
+        self.harness.charm.on.update_status.emit()
+        assert json.loads(data["device_requests"]) == {}
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
+        self.harness.charm.on.update_status.emit()
+        assert json.loads(data["device_requests"]) == {}
+
+    def test_repeating_action_preserves_unknown_enrollment_block(self):
+        """An indeterminate add is not waiting for a provider result."""
+        relation, target, _ = self._publish_scratch_disk()
+        with patch("microceph.enroll_vaultlocker_mapper", side_effect=ReadTimeout) as add:
+            self._return_mapper(relation, target)
+            blocked = self.storage.storage_status.status
+            assert isinstance(blocked, BlockedStatus)
+            assert "unknown" in blocked.message
+            retry = self._request_direct_encryption(target.path)
+            self.harness.charm.on.update_status.emit()
+        assert self.storage.storage_status.status == blocked
+        retry.fail.assert_called_once_with(blocked.message)
+        add.assert_called_once()
+
     def test_invalid_action_parameters_never_authorize_formatting(self):
         """Reject unsupported options before device discovery or native disk add."""
         relation = self._enable_direct_actions()
@@ -504,18 +547,9 @@ class TestVaultlockerActions(VaultlockerTestCase):
 
     def test_add_osd_action_result_enrolls_returned_mapper(self):
         """A matching result completes an asynchronous add-osd request once."""
-        relation_id = self._enable_direct_actions()
-        stable_path = "/dev/disk/by-id/wwn-0x5000c500aabbcc01"
+        relation_id, target, _ = self._publish_scratch_disk()
+        stable_path = target.path
         mapper_path = "/dev/mapper/crypt-a1b2c3d4"
-
-        with (
-            patch(
-                "storage.resolve_stable_block_device",
-                return_value=StableDevice(path=stable_path, rdev=2048),
-            ),
-            patch("storage.validate_fresh_encryption_target"),
-        ):
-            self._request_direct_encryption("/dev/vdb").fail.assert_not_called()
 
         with (
             patch("storage.validate_mapper_block_device"),
@@ -1004,6 +1038,37 @@ class TestVaultlockerReconciliation(VaultlockerTestCase):
         enroll_disks.assert_called_once_with(mapper_path)
         assert self.storage._stored.vaultlocker_devices[storage_name]["phase"] == "enrolled"
 
+    def test_missing_direct_target_does_not_block_another_mapper(self):
+        """A transient lookup failure should affect only the missing disk."""
+        relation = self._enable_direct_actions()
+        first = StableDevice("/dev/disk/by-id/a", 2048)
+        second = StableDevice("/dev/disk/by-id/b", 4096)
+        devices = {first.path: first, second.path: second}
+
+        def resolve(path):
+            if path not in devices:
+                raise FileNotFoundError(path)
+            return devices[path]
+
+        with (
+            patch("storage.resolve_stable_block_device", side_effect=resolve),
+            patch("storage.validate_fresh_encryption_target"),
+            patch("microceph.enroll_vaultlocker_mapper") as add,
+            patch("microceph.list_disk_cmd", return_value={"ConfiguredDisks": []}) as disks,
+        ):
+            self._request_direct_encryption(first.path, second.path).fail.assert_not_called()
+            del devices[first.path]
+            mapper = "/dev/mapper/crypt-test"
+            add.side_effect = lambda path: disks.return_value["ConfiguredDisks"].append(
+                {"path": path, "osd": 0}
+            )
+            self._return_mapper(relation, second)
+        add.assert_called_once_with(mapper)
+        requests = self.storage._stored.vaultlocker_devices
+        assert requests[f"add-osd:{first.path}"]["phase"] == "requested"
+        assert requests[f"add-osd:{second.path}"]["phase"] == "enrolled"
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
+
     def test_ambiguous_add_does_not_block_a_second_device(self):
         """Keep reconciling healthy results when another published disk add times out."""
         relation_id = self._add_joined_vaultlocker_relation()
@@ -1257,6 +1322,28 @@ class TestVaultlockerEnrollmentRecovery(VaultlockerTestCase):
 
 
 class TestVaultlockerDetach(VaultlockerTestCase):
+    def test_detach_preserves_confirmed_add_until_osd_can_be_identified(self):
+        """An empty disk list after a successful add does not establish safe cleanup."""
+        relation, name, target = self._attach_scratch_disk()
+        with patch("microceph.enroll_vaultlocker_mapper") as add:
+            self._return_mapper(relation, target)
+        add.assert_called_once()
+        assert self.storage._stored.vaultlocker_devices[name]["phase"] == "add-succeeded"
+        self.harness.detach_storage(name)
+        data = self.harness.get_relation_data(relation, self.harness.model.unit.name)
+        assert json.loads(data["device_requests"]) == {}
+        assert self.storage._stored.vaultlocker_devices[name]["withdrawn"]
+        assert isinstance(self.storage.storage_status.status, BlockedStatus)
+
+    def test_last_pending_detach_clears_provider_wait(self):
+        """No provider work remains after the only request has been withdrawn."""
+        _, name, _ = self._attach_scratch_disk()
+        assert isinstance(self.storage.storage_status.status, WaitingStatus)
+        self.harness.detach_storage(name)
+        self.harness.charm.on.update_status.emit()
+        assert not self.storage._stored.vaultlocker_devices
+        assert isinstance(self.storage.storage_status.status, ActiveStatus)
+
     def test_detaching_pending_storage_withdraws_vaultlocker_request(self):
         """Detaching before a result withdraws the uncompleted request."""
         relation_id = self._add_vaultlocker_relation()
