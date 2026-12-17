@@ -4,8 +4,10 @@
 """Smoke-test the wire contract consumed by this charm's vendored library."""
 
 import json
+from pathlib import Path
 
 import pytest
+import yaml
 from vaultlocker_interfaces.encrypted_device import (
     DeviceRequest,
     DeviceResult,
@@ -34,3 +36,16 @@ def test_duplicate_provider_targets_are_not_silently_overwritten():
     result = json.dumps({"mapper_path": MAPPER, "luks_uuid": LUKS_UUID})
     with pytest.raises(ValueError, match="duplicate fields"):
         parse_device_results(f'{{"{TARGET}": {result}, "{TARGET}": {result}}}')
+
+
+def test_encrypted_device_endpoint_is_provided_to_vaultlocker():
+    """The MicroCeph principal provides this relation to the Vaultlocker requirer."""
+    metadata = yaml.safe_load(Path("metadata.yaml").read_text(encoding="utf-8"))
+
+    assert metadata["provides"]["encrypted-device"] == {
+        "interface": "encrypted-device",
+        "optional": True,
+        "limit": 1,
+        "scope": "container",
+    }
+    assert "encrypted-device" not in metadata["requires"]

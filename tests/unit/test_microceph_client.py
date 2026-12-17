@@ -36,3 +36,27 @@ def test_disk_add_validation_error_is_definitive():
     }
     with pytest.raises(DiskAddRejected, match="unit is not eligible"):
         ClusterService(session, "http+unix://socket").add_osd(MAPPER)
+
+
+def test_add_osd_accepts_matching_success_without_wipe_or_native_encryption():
+    session = MagicMock()
+    session.request.return_value.json.return_value = {
+        "type": "sync",
+        "metadata": {"report": [{"path": MAPPER, "report": "Success"}]},
+    }
+    ClusterService(session, "http+unix://socket").add_osd(MAPPER)
+    session.request.assert_called_once()
+    args = session.request.call_args.kwargs
+    assert args["method"] == "post"
+    assert args["url"] == "http+unix://socket/1.0/disks"
+    assert args["json"] == {"path": [MAPPER], "encrypt": False, "wipe": False}
+
+
+def test_matching_failure_is_a_definitive_rejection():
+    session = MagicMock()
+    session.request.return_value.json.return_value = {
+        "type": "sync",
+        "metadata": {"report": [{"path": MAPPER, "report": "Failure"}]},
+    }
+    with pytest.raises(DiskAddRejected):
+        ClusterService(session, "http+unix://socket").add_osd(MAPPER)

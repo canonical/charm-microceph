@@ -315,3 +315,11 @@ def test_validate_mapper_rechecks_requested_device_number(mapper_host):
     (mapper / "slaves/sdb/dev").write_text("8:32", encoding="ascii")
     with pytest.raises(ValueError, match="requested device changed"):
         validate_mapper_block_device(MAPPER_PATH, TARGET, LUKS_UUID)
+
+
+def test_mapper_backed_by_another_disk_is_rejected(mapper_host):
+    """Matching UUIDs cannot authorize a mapper backed by a different device."""
+    mapper, _ = mapper_host
+    (mapper / "slaves/sdb/dev").write_text("8:32", encoding="ascii")
+    with pytest.raises(ValueError, match="not backed by the requested device"):
+        validate_mapper_block_device(MAPPER_PATH, TARGET, LUKS_UUID)

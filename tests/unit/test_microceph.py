@@ -750,3 +750,28 @@ class TestAZFlagSupported(unittest.TestCase):
     def test_returns_false_when_binary_missing(self, _mock_run):
         """Returns False when the microceph binary is not installed."""
         self.assertFalse(microceph._az_flag_supported())
+
+
+def test_external_luks_requires_admission_and_boot_recovery(tmp_path, monkeypatch):
+    """A snap with just one of these features cannot safely provision external LUKS."""
+    monkeypatch.setattr(microceph, "_MICROCEPH_SNAP", tmp_path)
+    (tmp_path / "commands").mkdir()
+    start = tmp_path / "commands/osd.start"
+    start.write_text("retry_pending=true")
+    assert not microceph.supports_external_luks()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/wipefs").touch()
+    assert microceph.supports_external_luks()
+    start.write_text("sleep infinity")
+    assert not microceph.supports_external_luks()
+
+
+def test_enroll_vaultlocker_mapper_submits_only_the_validated_mapper():
+    mapper = "/dev/mapper/crypt-test"
+    with (
+        patch("microceph._is_block_device_enrollable", return_value=True) as check,
+        patch("microceph.Client.from_socket") as connect,
+    ):
+        microceph.enroll_vaultlocker_mapper(mapper)
+    check.assert_called_once_with(mapper)
+    connect.return_value.cluster.add_osd.assert_called_once_with(mapper)
